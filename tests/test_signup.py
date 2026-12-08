@@ -1,10 +1,12 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.db import get_session
 from api.deps import get_bot_token
@@ -13,6 +15,7 @@ from api.models import GameSession, User, UserSession
 from core.enums.session_states import SessionState
 from core.enums.user_role_types import RoleType
 from core.enums.user_states import UserState
+from tests.conftest import TEST_DATABASE_URL
 from tests.test_telegram_auth import BOT_TOKEN, USER, make_fields, sign
 
 AUTH = {"Authorization": f"tma {sign(make_fields())}"}
@@ -164,3 +167,61 @@ async def test_signup_without_auth_returns_401(client, api_session, make_game):
     assert response.status_code == 401
     assert await api_session.get(User, USER["id"]) is None
     assert await count_signups(api_session, game.id) == 0
+
+
+@pytest_asyncio.fixture
+async def committed_game(database):
+    """Игра, закоммиченная по-настоящему: её видят параллельные соединения.
+
+    Транзакционная api_session тут не годится — у каждого «запроса» своё
+    соединение, а незакоммиченные данные другим соединениям не видны.
+    Поэтому за собой убираем вручную.
+    """
+    engine = create_async_engine(TEST_DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1))
+    sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessionmaker() as session:
+        game = GameSession(
+            city="Нячанг", location="Пирс", date=datetime.now(UTC) + timedelta(days=7),
+            timezone="Asia/Ho_Chi_Minh", finished=False,
+        )
+        session.add(game)
+        await session.commit()
+
+    yield sessionmaker, game
+
+    async with sessionmaker() as session:
+        await session.execute(delete(UserSession).where(UserSession.game_session_id == game.id))
+        await session.execute(delete(User).where(User.id == USER["id"]))
+        await session.execute(delete(GameSession).where(GameSession.id == game.id))
+        await session.commit()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_signups_create_one_session(committed_game):
+    # Двойное нажатие: два запроса одновременно, у каждого своя сессия и соединение.
+    sessionmaker, game = committed_game
+
+    async def override_get_session():
+        async with sessionmaker() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = override_get_session
+    app.dependency_overrides[get_bot_token] = lambda: BOT_TOKEN
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            responses = await asyncio.gather(
+                client.post(f"/schedule/{game.id}/signup", headers=AUTH),
+                client.post(f"/schedule/{game.id}/signup", headers=AUTH),
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert sorted(r.status_code for r in responses) == [200, 201]
+    async with sessionmaker() as session:
+        count = await session.scalar(
+            select(func.count()).select_from(UserSession)
+            .where(UserSession.game_session_id == game.id)
+        )
+    assert count == 1
