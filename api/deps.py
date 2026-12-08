@@ -2,7 +2,9 @@ import os
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.db import get_session
 from api.telegram_auth import verify_init_data
 from core.exceptions import InvalidInitData
 
@@ -36,3 +38,5 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[dict, Depends(get_current_user)]
+
+SessionDep = Annotated[AsyncSession, Depends(get_session)]

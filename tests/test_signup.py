@@ -1,0 +1,166 @@
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+
+from api.db import get_session
+from api.deps import get_bot_token
+from api.main import app
+from api.models import GameSession, User, UserSession
+from core.enums.session_states import SessionState
+from core.enums.user_role_types import RoleType
+from core.enums.user_states import UserState
+from tests.test_telegram_auth import BOT_TOKEN, USER, make_fields, sign
+
+AUTH = {"Authorization": f"tma {sign(make_fields())}"}
+
+
+@pytest_asyncio.fixture
+async def client(api_session):
+    """Клиент к настоящему приложению: база — тестовая сессия, токен — тестовый."""
+    async def override_get_session():
+        yield api_session
+
+    app.dependency_overrides[get_session] = override_get_session
+    app.dependency_overrides[get_bot_token] = lambda: BOT_TOKEN
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture
+async def make_game(api_session):
+    async def _make_game(days: int = 7, finished: bool = False) -> GameSession:
+        game = GameSession(
+            city="Нячанг", location="Пирс",
+            date=datetime.now(UTC) + timedelta(days=days),
+            timezone="Asia/Ho_Chi_Minh", finished=finished,
+        )
+        api_session.add(game)
+        await api_session.flush()
+        return game
+
+    return _make_game
+
+
+@pytest_asyncio.fixture
+async def bot_user(api_session):
+    """Пользователь, который уже писал боту: запись в user есть."""
+    user = User(
+        id=USER["id"], username="oksana", role=RoleType.PLAYER,
+        state=UserState.idle, recovery_attempts=0, is_error=False,
+    )
+    api_session.add(user)
+    await api_session.flush()
+    return user
+
+
+async def count_signups(api_session, game_id: int) -> int:
+    return await api_session.scalar(
+        select(func.count()).select_from(UserSession)
+        .where(UserSession.user_id == USER["id"], UserSession.game_session_id == game_id)
+    )
+
+
+@pytest.mark.asyncio
+async def test_signup_creates_registered_session(client, api_session, make_game, bot_user):
+    game = await make_game()
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 201
+    data = response.json()
+    assert set(data) == {"id", "city", "location", "date", "timezone"}
+    assert data["id"] == game.id
+    assert data["location"] == "Пирс"
+
+    user_session = await api_session.scalar(
+        select(UserSession).where(UserSession.game_session_id == game.id)
+    )
+    assert user_session.user_id == USER["id"]
+    assert user_session.state == SessionState.REGISTERED
+    assert user_session.finish_msg_ids == {}
+
+
+@pytest.mark.asyncio
+async def test_signup_creates_user_with_bot_defaults(client, api_session, make_game):
+    # Пришёл с сайта и ни разу не писал боту — записи в user ещё нет.
+    game = await make_game()
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 201
+    user = await api_session.get(User, USER["id"])
+    assert user.username == "oksana"
+    assert user.role == RoleType.PLAYER
+    assert user.state == UserState.idle
+    assert user.recovery_attempts == 0
+    assert user.is_error is False
+    assert await count_signups(api_session, game.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_signup_user_without_username(client, api_session, make_game):
+    # username в Telegram необязателен.
+    no_username = {k: v for k, v in USER.items() if k != "username"}
+    auth = {"Authorization": f"tma {sign(make_fields(user=json.dumps(no_username)))}"}
+    game = await make_game()
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=auth)
+
+    assert response.status_code == 201
+    user = await api_session.get(User, USER["id"])
+    assert user.username is None
+
+
+@pytest.mark.asyncio
+async def test_repeated_signup_returns_200_without_duplicate(client, api_session, make_game, bot_user):
+    game = await make_game()
+
+    first = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+    second = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert first.status_code == 201
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    assert await count_signups(api_session, game.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_signup_unknown_game_returns_404(client, api_session, bot_user):
+    response = await client.post("/schedule/999999/signup", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Игра не найдена"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days, finished", [
+    pytest.param(-1, False, id="past"),
+    pytest.param(7, True, id="finished"),
+])
+async def test_signup_closed_game_returns_404(client, api_session, make_game, bot_user, days, finished):
+    game = await make_game(days=days, finished=finished)
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Игра уже прошла"}
+    assert await count_signups(api_session, game.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_signup_without_auth_returns_401(client, api_session, make_game):
+    game = await make_game()
+
+    response = await client.post(f"/schedule/{game.id}/signup")
+
+    assert response.status_code == 401
+    assert await api_session.get(User, USER["id"]) is None
+    assert await count_signups(api_session, game.id) == 0

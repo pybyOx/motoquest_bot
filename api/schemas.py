@@ -26,3 +26,13 @@ class ScheduleOut(BaseModel):
     date: datetime
     timezone: str | None
     game_info: GameShortOut | None
+
+
+class SignupOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    city: str | None
+    location: str
+    date: datetime
+    timezone: str | None
