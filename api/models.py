@@ -4,6 +4,10 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from core.enums.session_states import SessionState
+from core.enums.user_role_types import RoleType
+from core.enums.user_states import UserState
+
 
 class Base(DeclarativeBase):
     """Общий предок всех моделей API — через него Alembic увидит все таблицы."""
@@ -22,6 +26,7 @@ class GameInfo(Base):
     slug: Mapped[str] = mapped_column(String(255))
     finish: Mapped[dict] = mapped_column(JSONB)
     description: Mapped[str] = mapped_column(Text, server_default="")
+    max_players: Mapped[int | None]
     points: Mapped[list["Point"]] = relationship(back_populates="game_info")
     game_sessions: Mapped[list["GameSession"]] = relationship(back_populates="game_info")
 
@@ -96,10 +101,10 @@ class User(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     username: Mapped[str | None] = mapped_column(String(255))
-    role: Mapped[str] = mapped_column(String(255))
-    state: Mapped[str] = mapped_column(String(255))
-    recovery_attempts: Mapped[int]
-    is_error: Mapped[bool] = mapped_column(Boolean)
+    role: Mapped[str] = mapped_column(String(255), default=RoleType.PLAYER)
+    state: Mapped[str] = mapped_column(String(255), default=UserState.idle)
+    recovery_attempts: Mapped[int] = mapped_column(default=0)
+    is_error: Mapped[bool] = mapped_column(Boolean, default=False)
     ui_msg_id: Mapped[int | None]
     # В базе это просто число с индексом, без внешнего ключа (так создал peewee).
     current_user_session_id: Mapped[int | None]
@@ -127,8 +132,8 @@ class UserSession(Base):
     current_point_id: Mapped[int | None] = mapped_column(
         ForeignKey("point.id", ondelete="SET NULL")
     )
-    state: Mapped[str] = mapped_column(String(255))
-    finish_msg_ids: Mapped[list] = mapped_column(JSONB)
+    state: Mapped[str] = mapped_column(String(255), default=SessionState.REGISTERED)
+    finish_msg_ids: Mapped[dict] = mapped_column(JSONB, default=dict)
 
 
 class UserEvent(Base):
