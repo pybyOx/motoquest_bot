@@ -265,13 +265,15 @@ async def test_concurrent_signups_create_one_session(committed_game):
     assert count == 1
 
 
-async def register(api_session, user_id: int, game_id: int) -> None:
+async def register(
+    api_session, user_id: int, game_id: int, state: SessionState = SessionState.REGISTERED,
+) -> None:
     """Пользователь уже записан на игру (как будто записался раньше)."""
     api_session.add(User(
         id=user_id, username=None, role=RoleType.PLAYER,
         state=UserState.idle, recovery_attempts=0, is_error=False,
     ))
-    api_session.add(UserSession(user_id=user_id, game_session_id=game_id))
+    api_session.add(UserSession(user_id=user_id, game_session_id=game_id, state=state))
     await api_session.flush()
 
 
@@ -364,3 +366,107 @@ async def test_concurrent_signups_do_not_overfill_last_seat(committed_game):
             .where(UserSession.game_session_id == game.id)
         )
     assert count == 1
+
+
+# --- Отмена записи: DELETE /schedule/{game_id}/signup ---
+
+
+@pytest.mark.asyncio
+async def test_cancel_deletes_registration(client, api_session, make_game):
+    game = await make_game()
+    await register(api_session, USER["id"], game.id)
+
+    response = await client.delete(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert await count_signups(api_session, game.id) == 0
+    # Сам пользователь остаётся — удаляется только запись на игру.
+    assert await api_session.get(User, USER["id"]) is not None
+
+
+@pytest.mark.asyncio
+async def test_cancel_keeps_other_players(client, api_session, make_game):
+    game = await make_game()
+    await register(api_session, OTHER_USER["id"], game.id)
+
+    response = await client.delete(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 204
+    other = await api_session.scalar(
+        select(func.count()).select_from(UserSession)
+        .where(UserSession.user_id == OTHER_USER["id"], UserSession.game_session_id == game.id)
+    )
+    assert other == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_when_not_registered_returns_204(client, api_session, make_game):
+    # Повторное нажатие «Отменить» (или записи не было) — не ошибка: итог тот же.
+    game = await make_game()
+
+    response = await client.delete(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 204
+    # Отмена не создаёт пользователя.
+    assert await api_session.get(User, USER["id"]) is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_frees_seat(client, api_session, make_game):
+    game = await make_game(max_players=1)
+    await register(api_session, OTHER_USER["id"], game.id)
+
+    full = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+    cancel = await client.delete(f"/schedule/{game.id}/signup", headers=OTHER_AUTH)
+    again = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert (full.status_code, cancel.status_code, again.status_code) == (409, 204, 201)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [SessionState.STARTED, SessionState.FINISHED])
+async def test_cancel_started_game_returns_409(client, api_session, make_game, state):
+    game = await make_game()
+    await register(api_session, USER["id"], game.id, state=state)
+
+    response = await client.delete(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Игра уже началась"}
+    assert await count_signups(api_session, game.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_unknown_game_returns_404(client):
+    response = await client.delete("/schedule/999999/signup", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Игра не найдена"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days, finished", [
+    pytest.param(-1, False, id="past"),
+    pytest.param(7, True, id="finished"),
+])
+async def test_cancel_closed_game_returns_404(client, api_session, make_game, days, finished):
+    game = await make_game(days=days, finished=finished)
+    await register(api_session, USER["id"], game.id)
+
+    response = await client.delete(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Игра уже прошла"}
+    assert await count_signups(api_session, game.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_without_auth_returns_401(client, api_session, make_game):
+    game = await make_game()
+    await register(api_session, USER["id"], game.id)
+
+    response = await client.delete(f"/schedule/{game.id}/signup")
+
+    assert response.status_code == 401
+    assert await count_signups(api_session, game.id) == 1

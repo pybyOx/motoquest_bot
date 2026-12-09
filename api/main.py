@@ -8,6 +8,7 @@ from sqlalchemy.orm import selectinload
 from api.deps import CurrentUser, SessionDep
 from api.models import GameInfo, GameSession, User, UserSession
 from api.schemas import GameOut, ScheduleOut, SignupOut
+from core.enums.session_states import SessionState
 
 
 app = FastAPI()
@@ -81,3 +82,29 @@ async def signup(session: SessionDep, tg_user: CurrentUser, game_id: int, respon
 
     await session.commit()
     return game
+
+
+@app.delete("/schedule/{game_id}/signup", status_code=204)
+async def cancel_signup(session: SessionDep, tg_user: CurrentUser, game_id: int):
+    user_id = tg_user["id"]
+
+    game = await session.get(GameSession, game_id)
+    if game is None:
+        raise HTTPException(status_code=404, detail="Игра не найдена")
+    elif game.finished or game.date <= datetime.now(UTC):
+        raise HTTPException(status_code=404, detail="Игра уже прошла")
+
+    user_session = await session.scalar(
+        select(UserSession)
+        .where(
+            UserSession.user_id == user_id,
+            UserSession.game_session_id == game.id
+            )
+    )
+    if user_session is None:
+        return
+    if user_session.state != SessionState.REGISTERED:
+        raise HTTPException(status_code=409, detail="Игра уже началась")
+
+    await session.delete(user_session)
+    await session.commit()
