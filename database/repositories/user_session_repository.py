@@ -39,6 +39,18 @@ class UserSessionRepository(BaseRepository[UserSession]):
             )
         )
 
+    def delete_registered(self, user_session_id: int, user_id: int) -> int:
+        return (
+            self.model
+            .delete()
+            .where(
+                (self.model.id == user_session_id) &
+                (self.model.user == user_id) &
+                (self.model.state == SessionState.REGISTERED)
+            )
+            .execute()
+        )
+
     def set_current_point(self, user_session_id: int, point_id: int) -> int:
         return (
             self.model

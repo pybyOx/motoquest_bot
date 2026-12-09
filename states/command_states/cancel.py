@@ -40,7 +40,9 @@ class CancelState(BaseUserState):
         if user_session.user.id != ctx.user_id:
             logging.warning(f"User {ctx.user_id} tried to cancel session {user_session.id} owned by {user_session.user.id}")
             return
-        self._user_session.delete_by_id(model_id=user_session.id)
+        if not self._user_session.delete_registered(user_session.id, ctx.user_id):
+            self._finish_action(ctx.user_id, "Эту запись уже нельзя отменить: игра началась")
+            return
         self._finish_action(ctx.user_id, f"✅ Запись на игру \n{user_session.game_session}\nуспешно отменена.")
 
     def _handle_message(self, ctx: Context, **_: Any) -> None:

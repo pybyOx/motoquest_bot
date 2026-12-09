@@ -160,3 +160,36 @@ def test_has_non_finished_ignores_sessions_of_other_game_session(
     UserSession.create(user=user, game_session=other_game_session)
 
     assert user_session_repo.has_non_finished(user_session.game_session.id) is False
+
+
+# ── delete_registered ─────────────────────────────────────────────────────────
+# Отмена записи игроком: удаляем только СВОЮ запись и только пока игра
+# не началась. Проверка и удаление — одним запросом, без окна между ними.
+
+def test_delete_registered_deletes_own_registered_session(user_session_repo, user_session, user):
+    deleted = user_session_repo.delete_registered(user_session.id, user_id=user.id)
+
+    assert deleted == 1
+    assert not UserSession.select().where(UserSession.id == user_session.id).exists()
+
+
+@pytest.mark.parametrize("state", [SessionState.STARTED, SessionState.FINISHED])
+def test_delete_registered_keeps_started_session(user_session_repo, user_session, user, state):
+    user_session.state = state
+    user_session.save()
+
+    deleted = user_session_repo.delete_registered(user_session.id, user_id=user.id)
+
+    assert deleted == 0
+    assert user_session_repo.get_by_id(user_session.id).state == state
+
+
+def test_delete_registered_keeps_session_of_other_user(user_session_repo, user_session, other_user):
+    deleted = user_session_repo.delete_registered(user_session.id, user_id=other_user.id)
+
+    assert deleted == 0
+    assert UserSession.select().where(UserSession.id == user_session.id).exists()
+
+
+def test_delete_registered_returns_zero_if_session_not_found(user_session_repo, user):
+    assert user_session_repo.delete_registered(999999, user_id=user.id) == 0
