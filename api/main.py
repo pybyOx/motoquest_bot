@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 from fastapi import FastAPI, HTTPException, Response
-from sqlalchemy import select
+from sqlalchemy import exists, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload
 
@@ -39,7 +39,12 @@ async def list_schedule(session: SessionDep):
 async def signup(session: SessionDep, tg_user: CurrentUser, game_id: int, response: Response):
     user_id = tg_user["id"]
 
-    game = await session.get(GameSession, game_id)
+    game = await session.get(
+        GameSession,
+        game_id,
+        with_for_update=True,
+        options=[selectinload(GameSession.game_info)]
+    )
     if game is None:
         raise HTTPException(status_code=404, detail="Игра не найдена")
     elif game.finished or game.date <= datetime.now(UTC):
@@ -51,14 +56,28 @@ async def signup(session: SessionDep, tg_user: CurrentUser, game_id: int, respon
         .on_conflict_do_nothing(index_elements=[User.id])
     )
 
-    created_id = await session.scalar(
-        insert(UserSession)
-        .values(user_id=user_id, game_session_id=game.id)
-        .on_conflict_do_nothing(index_elements=[UserSession.user_id, UserSession.game_session_id])
-        .returning(UserSession.id)
-    )
-    if created_id is None:
+    if await session.scalar(
+            select(exists().where(
+                UserSession.user_id == user_id,
+                UserSession.game_session_id == game.id
+            ))
+    ):
         response.status_code = 200
+
+        await session.commit()
+        return game
+
+    max_players = game.game_info.max_players if game.game_info is not None else None
+    if max_players is not None:
+        signups = await session.scalar(
+            select(func.count())
+            .select_from(UserSession)
+            .where(UserSession.game_session_id == game_id)
+        )
+        if signups >= max_players:
+            raise HTTPException(status_code=409, detail="Мест нет")
+
+    session.add(UserSession(user_id=user_id, game_session_id=game.id))
 
     await session.commit()
     return game

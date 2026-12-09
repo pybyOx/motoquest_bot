@@ -1,17 +1,18 @@
 import asyncio
+import itertools
 import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.db import get_session
 from api.deps import get_bot_token
 from api.main import app
-from api.models import GameSession, User, UserSession
+from api.models import GameInfo, GameSession, User, UserSession
 from core.enums.session_states import SessionState
 from core.enums.user_role_types import RoleType
 from core.enums.user_states import UserState
@@ -19,6 +20,8 @@ from tests.conftest import TEST_DATABASE_URL
 from tests.test_telegram_auth import BOT_TOKEN, USER, make_fields, sign
 
 AUTH = {"Authorization": f"tma {sign(make_fields())}"}
+OTHER_USER = {"id": 43, "first_name": "Мария", "username": "maria"}
+OTHER_AUTH = {"Authorization": f"tma {sign(make_fields(user=json.dumps(OTHER_USER)))}"}
 
 
 @pytest_asyncio.fixture
@@ -37,16 +40,46 @@ async def client(api_session):
         app.dependency_overrides.clear()
 
 
+_quest_numbers = itertools.count(1)
+
+
+def new_quest(max_players: int | None = None) -> GameInfo:
+    """Квест с уникальными title и slug (оба под уникальным индексом)."""
+    n = next(_quest_numbers)
+    return GameInfo(
+        title=f"Квест {n}", slug=f"quest-{n}",
+        finish={"text": "Финиш", "link": "https://example.com"},
+        max_players=max_players,
+    )
+
+
 @pytest_asyncio.fixture
 async def make_game(api_session):
-    async def _make_game(days: int = 7, finished: bool = False) -> GameSession:
+    async def _make_game(
+        days: int = 7, finished: bool = False,
+        quest: bool = False, max_players: int | None = None,
+    ) -> GameSession:
+        """Игра в расписании. Лимит мест задаётся у квеста (GameInfo).
+
+        Без quest и max_players игра без квеста (game_info_id = NULL,
+        как после удаления квеста) — лимита нет.
+        """
+        game_info = None
+        if quest or max_players is not None:
+            game_info = new_quest(max_players)
+            api_session.add(game_info)
+            await api_session.flush()
         game = GameSession(
+            game_info_id=game_info.id if game_info else None,
             city="Нячанг", location="Пирс",
             date=datetime.now(UTC) + timedelta(days=days),
             timezone="Asia/Ho_Chi_Minh", finished=finished,
         )
         api_session.add(game)
         await api_session.flush()
+        # Как в живом запросе: сессия не держит загруженный квест в памяти,
+        # эндпоинт должен сам достать его из базы.
+        api_session.expunge_all()
         return game
 
     return _make_game
@@ -180,7 +213,11 @@ async def committed_game(database):
     engine = create_async_engine(TEST_DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1))
     sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
     async with sessionmaker() as session:
+        game_info = new_quest()
+        session.add(game_info)
+        await session.flush()
         game = GameSession(
+            game_info_id=game_info.id,
             city="Нячанг", location="Пирс", date=datetime.now(UTC) + timedelta(days=7),
             timezone="Asia/Ho_Chi_Minh", finished=False,
         )
@@ -191,8 +228,9 @@ async def committed_game(database):
 
     async with sessionmaker() as session:
         await session.execute(delete(UserSession).where(UserSession.game_session_id == game.id))
-        await session.execute(delete(User).where(User.id == USER["id"]))
+        await session.execute(delete(User).where(User.id.in_([USER["id"], OTHER_USER["id"]])))
         await session.execute(delete(GameSession).where(GameSession.id == game.id))
+        await session.execute(delete(GameInfo).where(GameInfo.id == game.game_info_id))
         await session.commit()
     await engine.dispose()
 
@@ -219,6 +257,107 @@ async def test_concurrent_signups_create_one_session(committed_game):
         app.dependency_overrides.clear()
 
     assert sorted(r.status_code for r in responses) == [200, 201]
+    async with sessionmaker() as session:
+        count = await session.scalar(
+            select(func.count()).select_from(UserSession)
+            .where(UserSession.game_session_id == game.id)
+        )
+    assert count == 1
+
+
+async def register(api_session, user_id: int, game_id: int) -> None:
+    """Пользователь уже записан на игру (как будто записался раньше)."""
+    api_session.add(User(
+        id=user_id, username=None, role=RoleType.PLAYER,
+        state=UserState.idle, recovery_attempts=0, is_error=False,
+    ))
+    api_session.add(UserSession(user_id=user_id, game_session_id=game_id))
+    await api_session.flush()
+
+
+@pytest.mark.asyncio
+async def test_signup_full_game_returns_409(client, api_session, make_game):
+    game = await make_game(max_players=1)
+    await register(api_session, OTHER_USER["id"], game.id)
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Мест нет"}
+    assert await count_signups(api_session, game.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_signup_last_seat_returns_201(client, api_session, make_game):
+    game = await make_game(max_players=2)
+    await register(api_session, OTHER_USER["id"], game.id)
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 201
+    assert await count_signups(api_session, game.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_quest_without_limit_accepts_everyone(client, api_session, make_game):
+    # max_players = NULL у квеста — лимита нет.
+    game = await make_game(quest=True)
+    await register(api_session, OTHER_USER["id"], game.id)
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_already_registered_gets_200_even_when_full(client, api_session, make_game):
+    # Мест нет, но одно из них — его: это повтор, а не новая запись.
+    game = await make_game(max_players=1)
+    await register(api_session, USER["id"], game.id)
+
+    response = await client.post(f"/schedule/{game.id}/signup", headers=AUTH)
+
+    assert response.status_code == 200
+    assert await count_signups(api_session, game.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_signups_do_not_overfill_last_seat(committed_game):
+    # Два РАЗНЫХ игрока одновременно жмут на последнее место.
+    sessionmaker, game = committed_game
+    async with sessionmaker() as session:
+        await session.execute(
+            update(GameInfo).where(GameInfo.id == game.game_info_id).values(max_players=1)
+        )
+        await session.commit()
+
+    async def override_get_session():
+        # Без замедления запросы часто проходят по очереди сами собой, и тест
+        # не ловит гонку. Пауза перед каждым scalar гарантирует, что оба
+        # запроса посчитают места до того, как кто-то из них вставит запись.
+        async with sessionmaker() as session:
+            original_scalar = session.scalar
+
+            async def slow_scalar(*args, **kwargs):
+                await asyncio.sleep(0.05)
+                return await original_scalar(*args, **kwargs)
+
+            session.scalar = slow_scalar
+            yield session
+
+    app.dependency_overrides[get_session] = override_get_session
+    app.dependency_overrides[get_bot_token] = lambda: BOT_TOKEN
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            responses = await asyncio.gather(
+                client.post(f"/schedule/{game.id}/signup", headers=AUTH),
+                client.post(f"/schedule/{game.id}/signup", headers=OTHER_AUTH),
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert sorted(r.status_code for r in responses) == [201, 409]
     async with sessionmaker() as session:
         count = await session.scalar(
             select(func.count()).select_from(UserSession)
