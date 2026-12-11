@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/pybyOx/motoquest_bot/actions/workflows/tests.yml/badge.svg)](https://github.com/pybyOx/motoquest_bot/actions/workflows/tests.yml)
 
-Telegram-бот для проведения мотоквестов. Игроки получают локации, добираются до точек, решают задания и получают обратную связь от инспектора — всё через Telegram.
+Платформа для проведения мотоквестов: Telegram-бот ведёт игроков по точкам с заданиями и проверкой ответов инспектором, а REST API (FastAPI) обслуживает сайт — расписание игр, запись и отмену записи через Telegram Mini App. Бот и API работают с одной базой PostgreSQL.
 
 [English version](README.md)
 
@@ -14,16 +14,33 @@ Telegram-бот для проведения мотоквестов. Игроки
 - Инспектор видит ответы игроков и принимает их или отклоняет
 - Контент квеста описывается в JSON-файлах: локации, задания, подсказки, аудио, изображения
 - JSON-схема валидирует файл с игрой при загрузке
+- Автоматическое восстановление игрока после сбоя: бот возвращает его в последнее сохранённое состояние, после двух неудач уведомляет администратора (ручное восстановление — через CLI)
+
+## REST API
+
+| Метод | Путь | Что делает |
+|---|---|---|
+| GET | `/health` | Проверка, что сервис жив |
+| GET | `/games` | Список квестов с описаниями |
+| GET | `/schedule` | Ближайшие игры |
+| POST | `/schedule/{game_id}/signup` | Запись на игру |
+| DELETE | `/schedule/{game_id}/signup` | Отмена записи |
+
+- **Вход через Telegram Mini App:** клиент присылает `Authorization: tma <initData>`, сервер проверяет подпись HMAC-SHA256 токеном бота и свежесть `auth_date` (`api/telegram_auth.py`)
+- **Лимит мест и защита от гонок:** при записи строка игры блокируется (`SELECT ... FOR UPDATE`), поэтому два игрока не займут последнее место одновременно; повторное нажатие не создаёт дубль
+- SQLAlchemy 2.0 в async-режиме (asyncpg), схемы Pydantic, миграции Alembic
 
 ## Стек
 
 | Слой | Инструменты |
 |---|---|
 | Telegram | pyTelegramBotAPI 4.29.1 |
-| ORM / База данных | Peewee 3.18.2 + PostgreSQL 17 |
+| API | FastAPI, Pydantic, Uvicorn |
+| ORM / База данных | PostgreSQL 17; SQLAlchemy 2.0 async (API), Peewee 3.18.2 (бот) |
+| Миграции | Alembic |
 | Конфигурация | python-dotenv |
 | Валидация | jsonschema |
-| Тесты | pytest 9.0.3 — 137 тестов |
+| Тесты / CI | pytest 9.0.3 — 189 тестов, GitHub Actions |
 
 ## Архитектура
 
@@ -44,6 +61,8 @@ Telegram-бот для проведения мотоквестов. Игроки
 
 ```
 motokvest_bot/
+├── alembic/                # Миграции базы
+├── api/                    # REST API: приложение FastAPI, модели SQLAlchemy, вход через Telegram
 ├── bot/                    # Точка входа (main.py)
 ├── cli/                    # CLI: загрузить игру, назначить админа, восстановить пользователя
 ├── config_data/            # Конфиг из .env + JSON-схема для файлов игр
@@ -61,7 +80,7 @@ motokvest_bot/
 ├── presenters/             # Построители текстов и клавиатур
 ├── services/               # Бизнес-логика (AdminHandler, InspectorHandler, UIService, ...)
 ├── states/                 # State Machine: BaseUserState, StateFactory, классы состояний
-└── tests/                  # pytest: репозитории, сервисы, конфиг
+└── tests/                  # pytest: репозитории, сервисы, API, авторизация, CLI, конфиг
 ```
 
 ## Установка
@@ -88,7 +107,13 @@ MAIN_ADMIN_ID=telegram_user_id
 INSPECTOR_ID=telegram_user_id
 ```
 
-**3. Загрузить данные игры**
+**3. Применить миграции**
+
+```bash
+alembic upgrade head
+```
+
+**4. Загрузить данные игры**
 
 ```bash
 python -m cli.create_game games_data/way_of_the_dragon/game_dragon.json
@@ -96,16 +121,17 @@ python -m cli.create_game games_data/way_of_the_dragon/game_dragon.json
 
 Формат JSON и инструкция по созданию своей игры — в `games_data/README.md`.
 
-**4. Назначить администратора**
+**5. Назначить администратора**
 
 ```bash
 python -m cli.set_admin <telegram_user_id>
 ```
 
-**5. Запустить бота**
+**6. Запустить бота и API**
 
 ```bash
 python -m bot.main
+uvicorn api.main:app --reload   # документация API: http://localhost:8000/docs
 ```
 
 ## Запуск тестов

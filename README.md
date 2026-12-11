@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/pybyOx/motoquest_bot/actions/workflows/tests.yml/badge.svg)](https://github.com/pybyOx/motoquest_bot/actions/workflows/tests.yml)
 
-A Telegram bot for running motorcycle quest games. Players navigate between checkpoints, solve location-based tasks, and receive real-time inspector feedback — all through Telegram.
+A platform for running motorcycle quest games: a Telegram bot that guides players between checkpoints with location-based tasks and inspector feedback, plus a REST API (FastAPI) for the website — game schedule, sign-up and cancellation via Telegram Mini App. The bot and the API share one PostgreSQL database.
 
 [Русская версия](README_RU.md)
 
@@ -14,16 +14,33 @@ A Telegram bot for running motorcycle quest games. Players navigate between chec
 - Inspector panel: review player answers and approve or reject them
 - Game content defined in JSON (locations, tasks, hints, audio, images)
 - JSON schema validation when loading new games
+- Automatic player recovery after an error: the bot restores the last saved state; after two failed attempts it notifies the admin (manual recovery via CLI)
+
+## REST API
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/health` | Health check |
+| GET | `/games` | List of quests with descriptions |
+| GET | `/schedule` | Upcoming games |
+| POST | `/schedule/{game_id}/signup` | Sign up for a game |
+| DELETE | `/schedule/{game_id}/signup` | Cancel sign-up |
+
+- **Auth via Telegram Mini App:** the client sends `Authorization: tma <initData>`; the server verifies the HMAC-SHA256 signature with the bot token and checks `auth_date` freshness (`api/telegram_auth.py`)
+- **Seat limit and race protection:** sign-up locks the game row (`SELECT ... FOR UPDATE`), so two players can't take the last seat at the same time; a repeated tap doesn't create a duplicate
+- Async SQLAlchemy 2.0 (asyncpg), Pydantic schemas, Alembic migrations
 
 ## Tech Stack
 
 | Layer | Tools |
 |---|---|
 | Bot framework | pyTelegramBotAPI 4.29.1 |
-| ORM / Database | Peewee 3.18.2 + PostgreSQL 17 |
+| API | FastAPI, Pydantic, Uvicorn |
+| ORM / Database | PostgreSQL 17; SQLAlchemy 2.0 async (API), Peewee 3.18.2 (bot) |
+| Migrations | Alembic |
 | Config | python-dotenv |
 | Validation | jsonschema |
-| Tests | pytest 9.0.3 — 137 tests |
+| Tests / CI | pytest 9.0.3 — 189 tests, GitHub Actions |
 
 ## Architecture
 
@@ -44,6 +61,8 @@ Other patterns in use: decorator-based cross-cutting concerns (`with_context`, `
 
 ```
 motokvest_bot/
+├── alembic/                # Database migrations
+├── api/                    # REST API: FastAPI app, SQLAlchemy models, Telegram auth
 ├── bot/                    # Entry point (main.py)
 ├── cli/                    # CLI scripts: load game, set admin, recover user
 ├── config_data/            # Env config + JSON schema for game files
@@ -61,7 +80,7 @@ motokvest_bot/
 ├── presenters/             # Text and keyboard builders
 ├── services/               # Business logic (AdminHandler, InspectorHandler, UIService, ...)
 ├── states/                 # State machine: BaseUserState, StateFactory, all state classes
-└── tests/                  # pytest suite: repositories, services, config
+└── tests/                  # pytest suite: repositories, services, API, auth, CLI, config
 ```
 
 ## Setup
@@ -88,7 +107,13 @@ MAIN_ADMIN_ID=telegram_user_id
 INSPECTOR_ID=telegram_user_id
 ```
 
-**3. Load game data**
+**3. Apply migrations**
+
+```bash
+alembic upgrade head
+```
+
+**4. Load game data**
 
 ```bash
 python -m cli.create_game games_data/way_of_the_dragon/game_dragon.json
@@ -96,16 +121,17 @@ python -m cli.create_game games_data/way_of_the_dragon/game_dragon.json
 
 See `games_data/README.md` for the JSON format and how to create your own game.
 
-**4. Set admin role**
+**5. Set admin role**
 
 ```bash
 python -m cli.set_admin <telegram_user_id>
 ```
 
-**5. Run the bot**
+**6. Run the bot and the API**
 
 ```bash
 python -m bot.main
+uvicorn api.main:app --reload   # API docs: http://localhost:8000/docs
 ```
 
 ## Running Tests
